@@ -22,6 +22,7 @@ package dev.openan.workflow.engine.client;
 import dev.openan.workflow.engine.model.MessageContent;
 import dev.openan.workflow.engine.model.ReceivedMessage;
 import java.util.*;
+import java.util.function.Predicate;
 import org.a2aproject.sdk.client.ClientEvent;
 import org.a2aproject.sdk.client.MessageEvent;
 import org.a2aproject.sdk.client.TaskEvent;
@@ -34,9 +35,13 @@ public final class ProtocolResponses {
 
   /** Reduces ordered SDK events to final response snapshots. */
   public static List<ReceivedMessage> assemble(Iterable<ClientEvent> events) {
+    return reduce(events).snapshots();
+  }
+
+  static Accumulator reduce(Iterable<ClientEvent> events) {
     Accumulator accumulator = new Accumulator();
     events.forEach(accumulator::accept);
-    return accumulator.snapshots();
+    return accumulator;
   }
 
   static MessageContent content(Message message) {
@@ -55,10 +60,39 @@ public final class ProtocolResponses {
         || state == TaskState.TASK_STATE_REJECTED;
   }
 
+  static void appendText(List<Part<?>> parts, StringBuilder text) {
+    for (Part<?> part : parts) if (part instanceof TextPart value) text.append(value.text());
+  }
+
+  private enum ArtifactKeyKind {
+    ID,
+    NAME,
+    SNAPSHOT,
+    STREAM
+  }
+
+  private record ArtifactKey(ArtifactKeyKind kind, String value) {
+    static ArtifactKey of(Artifact artifact, ArtifactKeyKind origin, int index) {
+      if (artifact.artifactId() != null && !artifact.artifactId().isBlank()) {
+        return new ArtifactKey(ArtifactKeyKind.ID, artifact.artifactId());
+      }
+      if (artifact.name() != null && !artifact.name().isBlank()) {
+        return new ArtifactKey(ArtifactKeyKind.NAME, artifact.name());
+      }
+      return new ArtifactKey(origin, Integer.toString(index));
+    }
+
+    boolean hasId() {
+      return kind == ArtifactKeyKind.ID;
+    }
+  }
+
   /** Per-stream accumulator, never shared across tasks or subscriptions. */
   static final class Accumulator {
-    private final Map<String, Artifact> artifacts = new LinkedHashMap<>();
+    private final Map<ArtifactKey, Artifact> artifacts = new LinkedHashMap<>();
+    private final Set<ArtifactKey> streamedKeys = new HashSet<>();
     private final Map<String, MessageContent> messages = new LinkedHashMap<>();
+    private final Set<String> fallbackMessages = new LinkedHashSet<>();
     private Map<String, Object> taskMetadata = Map.of();
     private MessageContent statusMessage;
     private boolean hasTask;
@@ -67,18 +101,21 @@ public final class ProtocolResponses {
       if (event instanceof MessageEvent message) {
         Message value = message.getMessage();
         messages.put(value.messageId(), content(value));
+        addFallbackMessage(value);
       } else if (event instanceof TaskEvent task) {
-        snapshot(task.getTask(), true);
+        snapshot(task.getTask(), key -> true);
       } else if (event instanceof TaskUpdateEvent update) {
-        snapshot(update.getTask(), false);
         if (update.getUpdateEvent() instanceof TaskArtifactUpdateEvent artifact) {
-          append(artifact);
-        } else if (update.getUpdateEvent() instanceof TaskStatusUpdateEvent status) {
-          statusMessage = content(status.status().message());
-          // SDK task snapshots already include the delta. Seed missing artifacts,
-          // but never append that snapshot or overwrite raw delta fields with it.
-          if (update.getTask().artifacts() != null) {
-            update.getTask().artifacts().forEach(a -> artifacts.putIfAbsent(a.artifactId(), a));
+          ArtifactKey key =
+              ArtifactKey.of(artifact.artifact(), ArtifactKeyKind.STREAM, streamedKeys.size());
+          snapshot(update.getTask(), candidate -> candidate.hasId() && !candidate.equals(key));
+          append(artifact, key);
+        } else {
+          snapshot(update.getTask(), ArtifactKey::hasId);
+          if (update.getUpdateEvent() instanceof TaskStatusUpdateEvent status) {
+            Message message = status.status().message();
+            statusMessage = content(message);
+            addFallbackMessage(message);
           }
         }
       }
@@ -96,22 +133,23 @@ public final class ProtocolResponses {
       return List.of();
     }
 
-    private void snapshot(Task task, boolean authoritative) {
-      if (task == null) return;
+    private void snapshot(Task task, Predicate<ArtifactKey> acceptsArtifact) {
       hasTask = true;
       if (task.metadata() != null) taskMetadata = task.metadata();
       if (task.status() != null) statusMessage = content(task.status().message());
-      if (authoritative && task.artifacts() != null) {
-        artifacts.clear();
-        for (Artifact artifact : task.artifacts()) {
-          artifacts.put(artifact.artifactId(), artifact);
-        }
+      if (task.artifacts() == null) return;
+      int index = 0;
+      for (Artifact artifact : task.artifacts()) {
+        ArtifactKey key = ArtifactKey.of(artifact, ArtifactKeyKind.SNAPSHOT, index++);
+        // The SDK's projected task can contain copies of deltas. The caller limits which
+        // artifacts can seed the accumulator from that projection.
+        if (acceptsArtifact.test(key) && !streamedKeys.contains(key)) artifacts.put(key, artifact);
       }
     }
 
-    private void append(TaskArtifactUpdateEvent event) {
+    private void append(TaskArtifactUpdateEvent event, ArtifactKey key) {
       Artifact value = event.artifact();
-      Artifact previous = artifacts.get(value.artifactId());
+      Artifact previous = artifacts.get(key);
       if (Boolean.TRUE.equals(event.append()) && previous != null) {
         List<Part<?>> parts = new ArrayList<>(previous.parts());
         parts.addAll(value.parts());
@@ -121,13 +159,32 @@ public final class ProtocolResponses {
         value =
             new Artifact(
                 value.artifactId(),
-                value.name() == null ? previous.name() : value.name(),
-                value.description() == null ? previous.description() : value.description(),
+                value.name() == null || value.name().isEmpty() ? previous.name() : value.name(),
+                value.description() == null || value.description().isEmpty()
+                    ? previous.description()
+                    : value.description(),
                 parts,
                 metadata,
-                value.extensions() == null ? previous.extensions() : value.extensions());
+                value.extensions() == null || value.extensions().isEmpty()
+                    ? previous.extensions()
+                    : value.extensions());
       }
-      artifacts.put(value.artifactId(), value);
+      artifacts.put(key, value);
+      streamedKeys.add(key);
+    }
+
+    String responseText() {
+      if (artifacts.isEmpty()) return String.join("", fallbackMessages);
+      StringBuilder text = new StringBuilder();
+      artifacts.values().forEach(artifact -> appendText(artifact.parts(), text));
+      return text.toString();
+    }
+
+    private void addFallbackMessage(Message message) {
+      if (message == null) return;
+      StringBuilder text = new StringBuilder();
+      appendText(message.parts(), text);
+      if (!text.isEmpty()) fallbackMessages.add(text.toString());
     }
 
     List<ReceivedMessage> snapshots() {

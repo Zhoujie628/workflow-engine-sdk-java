@@ -26,7 +26,6 @@ import io.opentelemetry.context.Context;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -55,11 +54,8 @@ import org.a2aproject.sdk.spec.Artifact;
 import org.a2aproject.sdk.spec.ListTasksParams;
 import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.MessageSendParams;
-import org.a2aproject.sdk.spec.Part;
 import org.a2aproject.sdk.spec.Task;
-import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
 import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
-import org.a2aproject.sdk.spec.TextPart;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -171,79 +167,7 @@ public class A2ATransport implements AutoCloseable {
   }
 
   public static String extractResponseText(Iterable<ClientEvent> events) {
-    // A2A clients commonly expose the same artifact three times: first as an artifact update,
-    // then in the Task snapshot attached to a status update, and finally in the terminal Task.
-    // Treat artifact updates as the authoritative stream and use snapshots/messages only as
-    // fallbacks. Blindly concatenating every representation corrupts workflow input.
-    Map<String, StringBuilder> streamedArtifacts = new LinkedHashMap<>();
-    Map<String, String> snapshotArtifacts = new LinkedHashMap<>();
-    Set<String> fallbackMessages = new LinkedHashSet<>();
-    for (ClientEvent event : events) {
-      if (event instanceof TaskEvent te) {
-        captureTaskArtifacts(te.getTask(), snapshotArtifacts);
-      } else if (event instanceof TaskUpdateEvent tue) {
-        captureTaskArtifacts(tue.getTask(), snapshotArtifacts);
-        if (tue.getUpdateEvent() instanceof TaskArtifactUpdateEvent ae) {
-          String artifactId = artifactKey(ae.artifact(), streamedArtifacts.size());
-          String chunk = artifactText(ae.artifact());
-          if (Boolean.TRUE.equals(ae.append())) {
-            streamedArtifacts
-                .computeIfAbsent(artifactId, ignored -> new StringBuilder())
-                .append(chunk);
-          } else {
-            streamedArtifacts.put(artifactId, new StringBuilder(chunk));
-          }
-        }
-        if (tue.getUpdateEvent() instanceof TaskStatusUpdateEvent sue
-            && sue.status().message() != null) {
-          addFallbackMessage(sue.status().message(), fallbackMessages);
-        }
-      } else if (event instanceof MessageEvent me) {
-        addFallbackMessage(me.getMessage(), fallbackMessages);
-      }
-    }
-    if (!streamedArtifacts.isEmpty()) {
-      return concatenate(streamedArtifacts.values());
-    }
-    if (!snapshotArtifacts.isEmpty()) {
-      return concatenate(snapshotArtifacts.values());
-    }
-    return String.join("", fallbackMessages);
-  }
-
-  private static void captureTaskArtifacts(Task task, Map<String, String> artifacts) {
-    if (task == null || task.artifacts() == null) return;
-    for (Artifact artifact : task.artifacts()) {
-      artifacts.put(artifactKey(artifact, artifacts.size()), artifactText(artifact));
-    }
-  }
-
-  private static String artifactKey(Artifact artifact, int fallbackIndex) {
-    if (artifact.artifactId() != null && !artifact.artifactId().isBlank()) {
-      return artifact.artifactId();
-    }
-    if (artifact.name() != null && !artifact.name().isBlank()) {
-      return artifact.name();
-    }
-    return "artifact-" + fallbackIndex;
-  }
-
-  private static String artifactText(Artifact artifact) {
-    StringBuilder text = new StringBuilder();
-    extractTextFromArtifact(artifact, text);
-    return text.toString();
-  }
-
-  private static void addFallbackMessage(Message message, Set<String> messages) {
-    StringBuilder text = new StringBuilder();
-    extractTextFromMessage(message, text);
-    if (!text.isEmpty()) messages.add(text.toString());
-  }
-
-  private static String concatenate(Iterable<?> values) {
-    StringBuilder text = new StringBuilder();
-    for (Object value : values) text.append(value);
-    return text.toString();
+    return ProtocolResponses.reduce(events).responseText();
   }
 
   // ------------------------------------------------------------------
@@ -256,12 +180,12 @@ public class A2ATransport implements AutoCloseable {
   }
 
   public static void extractTextFromArtifact(Artifact artifact, StringBuilder sb) {
-    for (Part<?> part : artifact.parts()) if (part instanceof TextPart tp) sb.append(tp.text());
+    ProtocolResponses.appendText(artifact.parts(), sb);
   }
 
   public static void extractTextFromMessage(Message message, StringBuilder sb) {
     if (message == null) return;
-    for (Part<?> part : message.parts()) if (part instanceof TextPart tp) sb.append(tp.text());
+    ProtocolResponses.appendText(message.parts(), sb);
   }
 
   public static String extractResponseTaskState(Iterable<ClientEvent> events) {
@@ -371,12 +295,13 @@ public class A2ATransport implements AutoCloseable {
 
   private static SendMessageResult eventResult(ClientEvent event) {
     List<ClientEvent> eventList = List.of(event);
+    var response = ProtocolResponses.reduce(eventList);
     return SendMessageResult.builder()
-        .text(extractResponseText(eventList))
+        .text(response.responseText())
         .task(extractResponseTask(eventList))
         .metadata(extractResponseMetadata(eventList))
         .taskState(extractResponseTaskState(eventList))
-        .receivedMessages(ProtocolResponses.assemble(eventList))
+        .receivedMessages(response.snapshots())
         .build();
   }
 
@@ -485,7 +410,8 @@ public class A2ATransport implements AutoCloseable {
                               callContext,
                               eventSink,
                               s -> log.info("[A2A] {}", s));
-                      String responseText = extractResponseText(events);
+                      var response = ProtocolResponses.reduce(events);
+                      String responseText = response.responseText();
                       String taskState = extractResponseTaskState(events);
                       Map<String, Object> respMetadata = extractResponseMetadata(events);
                       Task task = extractResponseTask(events);
@@ -499,7 +425,7 @@ public class A2ATransport implements AutoCloseable {
                           .task(task)
                           .metadata(respMetadata)
                           .taskState(taskState)
-                          .receivedMessages(ProtocolResponses.assemble(events))
+                          .receivedMessages(response.snapshots())
                           .build();
                     } catch (Exception e) {
                       RemoteA2AErrorException remoteError = RemoteA2AErrorException.findIn(e);

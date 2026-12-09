@@ -685,13 +685,14 @@ public class DefaultA2AJavaClientRuntime
                   synchronized (events) {
                     snapshot = List.copyOf(events);
                   }
+                  var response = ProtocolResponses.reduce(snapshot);
                   future.complete(
                       SendMessageResult.builder()
-                          .text(A2ATransport.extractResponseText(snapshot))
+                          .text(response.responseText())
                           .task(A2ATransport.extractResponseTask(snapshot))
                           .taskState(A2ATransport.extractResponseTaskState(snapshot))
                           .metadata(A2ATransport.extractResponseMetadata(snapshot))
-                          .receivedMessages(ProtocolResponses.assemble(snapshot))
+                          .receivedMessages(response.snapshots())
                           .build());
                 }
               }),

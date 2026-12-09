@@ -58,6 +58,66 @@ class ProtocolResponsesTest {
         .build();
   }
 
+  @Test
+  void mixedSnapshotsAndDeltasAgreeOnTextAndStructuredOutputs() {
+    Artifact a = artifact("a", "first;", Map.of());
+    Artifact b = artifact("b", "second;", Map.of());
+    Task first = task(TaskState.TASK_STATE_WORKING, List.of(a), null);
+    Task last = task(TaskState.TASK_STATE_COMPLETED, List.of(b), null);
+    List<ClientEvent> events =
+        List.of(
+            new TaskEvent(first),
+            new TaskUpdateEvent(first, update(b, false)),
+            new TaskEvent(last));
+    assertEquals("first;second;", A2ATransport.extractResponseText(events));
+    assertEquals(List.of("first;", "second;"), ProtocolResponses.assemble(events).get(0).outputs());
+  }
+
+  @Test
+  void retainsDistinctSnapshotsWhenArtifactIdsAreMissing() {
+    Artifact a =
+        Artifact.builder().artifactId("").name("city-a").parts(new TextPart("first;")).build();
+    Artifact b =
+        Artifact.builder().artifactId("").name("city-b").parts(new TextPart("second;")).build();
+    List<ClientEvent> events =
+        List.of(new TaskEvent(task(TaskState.TASK_STATE_COMPLETED, List.of(a, b), null)));
+    assertEquals("first;second;", A2ATransport.extractResponseText(events));
+    assertEquals(List.of("first;", "second;"), ProtocolResponses.assemble(events).get(0).outputs());
+  }
+
+  @Test
+  void statusProjectionDoesNotReplayAnonymousStreamArtifacts() {
+    Artifact anonymous = Artifact.builder().artifactId("").parts(new TextPart("answer")).build();
+    var delta = update(anonymous, false);
+    Task projected =
+        org.a2aproject.sdk.spec.util.Utils.appendArtifactToTask(
+            task(TaskState.TASK_STATE_WORKING, List.of(), null), delta, "task");
+    var done =
+        TaskStatusUpdateEvent.builder()
+            .taskId("task")
+            .contextId("context")
+            .status(new TaskStatus(TaskState.TASK_STATE_COMPLETED))
+            .build();
+    List<ClientEvent> events =
+        List.of(new TaskUpdateEvent(projected, delta), new TaskUpdateEvent(projected, done));
+    assertEquals("answer", A2ATransport.extractResponseText(events));
+    assertEquals(List.of("answer"), ProtocolResponses.assemble(events).get(0).outputs());
+  }
+
+  @Test
+  void retainsUnrelatedArtifactFromPreviousSnapshot() {
+    var first =
+        new TaskEvent(
+            task(TaskState.TASK_STATE_WORKING, List.of(artifact("a", "first;", Map.of())), null));
+    var last =
+        new TaskEvent(
+            task(
+                TaskState.TASK_STATE_COMPLETED, List.of(artifact("b", "second;", Map.of())), null));
+    assertEquals(
+        List.of("first;", "second;"),
+        ProtocolResponses.assemble(List.of(first, last)).get(0).outputs());
+  }
+
   // TC-ENG | appendDoesNotCountSdkSnapshotTwiceAndReplaceIsAuthoritative
   //
   // 输入: 目标方法的输入参数
@@ -96,9 +156,9 @@ class ProtocolResponsesTest {
         new TaskUpdateEvent(
             task(TaskState.TASK_STATE_WORKING, List.of(replacement), null),
             update(replacement, false)));
-    events.add(
-        new TaskEvent(task(TaskState.TASK_STATE_COMPLETED, List.of(replacement, other), null)));
+    events.add(new TaskEvent(task(TaskState.TASK_STATE_COMPLETED, List.of(other, first), null)));
     var completed = ProtocolResponses.assemble(events).get(0);
+    assertEquals("replacedcity2", A2ATransport.extractResponseText(events));
     assertEquals(List.of("replaced", "city2"), completed.outputs());
     assertEquals(
         List.of("a", "b"), completed.artifacts().stream().map(Artifact::artifactId).toList());

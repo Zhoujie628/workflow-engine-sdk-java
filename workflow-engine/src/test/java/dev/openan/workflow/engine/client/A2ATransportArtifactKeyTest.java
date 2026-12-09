@@ -7,9 +7,7 @@ package dev.openan.workflow.engine.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,43 +33,40 @@ class A2ATransportArtifactKeyTest {
     return builder.build();
   }
 
-  private static String artifactKey(Artifact a, int index) throws Exception {
-    Method m = A2ATransport.class.getDeclaredMethod("artifactKey", Artifact.class, int.class);
-    m.setAccessible(true);
-    return (String) m.invoke(null, a, index);
+  private static TaskEvent snapshot(Artifact... artifacts) {
+    return new TaskEvent(
+        Task.builder()
+            .id("t")
+            .contextId("c")
+            .status(new TaskStatus(TaskState.TASK_STATE_COMPLETED))
+            .artifacts(List.of(artifacts))
+            .build());
   }
 
-  // TC-ENG-970 | artifactKey：id 优先
-  //
-  // 输入: 目标方法的输入参数
-  // 预期输出: 预期行为结果
-  // 断言点: 返回值/状态断言
-  // 防回归: 若对应行为被改变，本用例失败
   @Test
-  void artifactKeyPrefersId() throws Exception {
-    assertEquals("id-1", artifactKey(artifact("id-1", "name", "x"), 0));
+  void artifactKeyPrefersId() {
+    assertEquals(
+        "xy",
+        A2ATransport.extractResponseText(
+            List.of(snapshot(artifact("id-1", "same", "x"), artifact("id-2", "same", "y")))));
   }
 
-  // TC-ENG-971 | artifactKey：空白 id 回退 name
-  //
-  // 输入: 目标方法的输入参数
-  // 预期输出: 预期行为结果
-  // 断言点: 返回值/状态断言
-  // 防回归: 若对应行为被改变，本用例失败
   @Test
-  void artifactKeyFallsBackToName() throws Exception {
-    assertEquals("name-1", artifactKey(artifact(" ", "name-1", "x"), 0));
+  void artifactKeyFallsBackToName() {
+    assertEquals(
+        "new",
+        A2ATransport.extractResponseText(
+            List.of(
+                snapshot(artifact(" ", "name-1", "old")),
+                snapshot(artifact("", "name-1", "new")))));
   }
 
-  // TC-ENG-972 | artifactKey：id/name 都空 → artifact-<index>
-  //
-  // 输入: 目标方法的输入参数
-  // 预期输出: 预期行为结果
-  // 断言点: 返回值/状态断言
-  // 防回归: 若对应行为被改变，本用例失败
   @Test
-  void artifactKeyFallsBackToIndex() throws Exception {
-    assertEquals("artifact-3", artifactKey(artifact(" ", " ", "x"), 3));
+  void artifactKeyFallsBackToIndex() {
+    assertEquals(
+        "xy",
+        A2ATransport.extractResponseText(
+            List.of(snapshot(artifact(" ", " ", "x"), artifact("", "", "y")))));
   }
 
   // TC-ENG-973 | 追加 artifact：append=true 多帧拼接
@@ -114,30 +109,22 @@ class A2ATransportArtifactKeyTest {
     assertEquals("one-two", text);
   }
 
-  // TC-ENG-974 | captureTaskArtifacts：null task/null artifacts 不崩
+  // TC-ENG-974 | 无 artifacts 的快照返回空文本
   //
   // 输入: 空值/空白输入
   // 预期输出: 抛出对应异常或返回空结果
   // 断言点: 异常类型 + 消息关键字 或 空结果
   // 防回归: 若对应行为被改变，本用例失败
   @Test
-  void captureNullTaskAndArtifactsIsSafe() throws Exception {
-    Method m = A2ATransport.class.getDeclaredMethod("captureTaskArtifacts", Task.class, Map.class);
-    m.setAccessible(true);
-    Map<String, String> sink = new HashMap<>();
-    m.invoke(null, null, sink);
-    m.invoke(
-        null,
+  void missingArtifactsProduceEmptyText() {
+    Task task =
         Task.builder()
             .id("t")
             .contextId("c")
             .status(new TaskStatus(TaskState.TASK_STATE_WORKING))
             .artifacts(null)
-            .history(List.of())
-            .metadata(Map.of())
-            .build(),
-        sink);
-    assertTrue(sink.isEmpty());
+            .build();
+    assertEquals("", A2ATransport.extractResponseText(List.of(new TaskEvent(task))));
   }
 
   // TC-ENG-975 | 无 artifactId/name 的快照 artifact 用索引键

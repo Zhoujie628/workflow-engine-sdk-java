@@ -169,19 +169,13 @@ class ProtocolResponsesAccumulatorTest {
     assertFalse(snapshots(accumulator).isEmpty());
   }
 
-  // TC-ENG-854 | 权威 TaskEvent 清空并替换 artifact
-  //
-  // 输入: 目标方法的输入参数
-  // 预期输出: 预期行为结果
-  // 断言点: 返回值/状态断言
-  // 防回归: 若对应行为被改变，本用例失败
   @Test
-  void authoritativeTaskReplacesArtifacts() throws Exception {
-    Object accumulator = newAccumulator();
-    accept(accumulator, new TaskEvent(taskWithArtifact("old")));
-    accept(accumulator, new TaskEvent(taskWithArtifact("new")));
-    List<?> snapshots = snapshots(accumulator);
-    assertTrue(snapshots.stream().anyMatch(item -> item.toString().contains("new")));
+  void incrementalSnapshotsRetainDistinctArtifacts() {
+    var accumulator = new ProtocolResponses.Accumulator();
+    accumulator.acceptIncrementally(new TaskEvent(taskWithArtifact("old")));
+    var snapshot = accumulator.acceptIncrementally(new TaskEvent(taskWithArtifact("new"))).get(0);
+    assertEquals(
+        List.of("old", "new"), snapshot.artifacts().stream().map(Artifact::artifactId).toList());
   }
 
   // TC-ENG-855 | append=true 合并两帧 parts 与 metadata
@@ -236,20 +230,5 @@ class ProtocolResponsesAccumulatorTest {
     assertTrue(joined.contains("two"));
     assertTrue(joined.contains("v1"));
     assertTrue(joined.contains("v2"));
-  }
-
-  // TC-ENG-856 | snapshot(null task) 不抛且不改状态
-  //
-  // 输入: 空值/空白输入
-  // 预期输出: 抛出对应异常或返回空结果
-  // 断言点: 异常类型 + 消息关键字 或 空结果
-  // 防回归: 若对应行为被改变，本用例失败
-  @Test
-  void nullTaskSnapshotIsNoop() throws Exception {
-    Object accumulator = newAccumulator();
-    Method m = accumulator.getClass().getDeclaredMethod("snapshot", Task.class, boolean.class);
-    m.setAccessible(true);
-    m.invoke(accumulator, null, true);
-    assertEquals(0, snapshots(accumulator).size());
   }
 }
